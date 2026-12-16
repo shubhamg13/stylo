@@ -15,7 +15,6 @@ use crate::custom_properties::{
     remove_and_insert_initial_value, substitute_references_if_needed_and_apply,
 };
 use crate::dom::{AttributeTracker, DummyElementContext, ElementContext, TElement};
-#[cfg(feature = "gecko")]
 use crate::font_metrics::FontMetricsOrientation;
 use crate::properties::{
     CASCADE_PROPERTY, CSSWideKeyword, ComputedValues, DeclarationImportanceIterator, LonghandId,
@@ -41,7 +40,6 @@ use crate::substitution::{
     SubstitutionFunctionKind, SubstitutionReplacementContext,
 };
 use crate::values::computed::ToComputedValue;
-#[cfg(feature = "gecko")]
 use crate::values::specified::length::FontBaseSize;
 use crate::values::specified::position::PositionTryFallbacksTryTactic;
 use crate::values::{computed, specified};
@@ -821,6 +819,9 @@ pub(crate) struct Cascade<'a> {
     references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
     /// Set of prioritary properties that have already been applied.
     ensured_prioritary: PrioritaryPropertyIdSet,
+    /// Whether `font-size` was explicitly inherited via a CSS-wide keyword, in
+    /// which case `font-size: math` scaling must not be applied.
+    font_size_is_inherited: bool,
 }
 
 impl<'a> Cascade<'a> {
@@ -840,6 +841,7 @@ impl<'a> Cascade<'a> {
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
+            font_size_is_inherited: false,
         }
     }
 
@@ -857,6 +859,7 @@ impl<'a> Cascade<'a> {
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
+            font_size_is_inherited: false,
         }
     }
 
@@ -994,8 +997,9 @@ impl<'a> Cascade<'a> {
                 self.recompute_keyword_font_size_if_needed(context);
             },
             FontSize => {
-                if self.seen.longhands.contains(LonghandId::MathDepth) {
-                    #[cfg(feature = "gecko")]
+                if !self.font_size_is_inherited
+                    && self.seen.longhands.contains(LonghandId::MathDepth)
+                {
                     Self::recompute_math_font_size_if_needed(context);
                 }
                 if self.seen.longhands.contains(LonghandId::XLang)
@@ -1159,6 +1163,9 @@ impl<'a> Cascade<'a> {
         };
 
         self.seen.longhands.insert(longhand_id);
+        if longhand_id == LonghandId::FontSize && can_skip_apply {
+            self.font_size_is_inherited = true;
+        }
         if origin != CascadeOrigin::UA {
             self.author_or_user_specified.insert(longhand_id);
         }
@@ -1531,7 +1538,6 @@ impl<'a> Cascade<'a> {
     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
     /// should we unship that feature or standardize it?
-    #[cfg(feature = "gecko")]
     fn recompute_math_font_size_if_needed(context: &mut computed::Context) {
         use crate::values::generics::NonNegative;
 
@@ -1597,46 +1603,51 @@ impl<'a> Cascade<'a> {
             }
         }
 
-        let (new_size, new_unconstrained_size) = {
+        // Calculate scale factor following MathML Core's algorithm.
+        let scale = {
             use crate::values::specified::font::QueryFontMetricsFlags;
 
             let builder = &context.builder;
             let font = builder.get_font();
             let parent_font = builder.get_parent_font();
 
-            let delta = font.mMathDepth.saturating_sub(parent_font.mMathDepth);
-
-            if delta == 0 {
+            let parent_math_depth = *parent_font.get_math_depth();
+            let computed_math_depth = *font.get_math_depth();
+            if parent_math_depth == computed_math_depth {
                 return;
             }
+
+            // Script scale factors are independent of orientation.
+            let font_metrics = context.query_font_metrics(
+                FontBaseSize::InheritedStyle,
+                FontMetricsOrientation::Horizontal,
+                QueryFontMetricsFlags::NEEDS_MATH_SCALES,
+            );
+            scale_factor_for_math_depth_change(
+                parent_math_depth as i32,
+                computed_math_depth as i32,
+                font_metrics.script_percent_scale_down,
+                font_metrics.script_script_percent_scale_down,
+            )
+        };
+
+        #[cfg(feature = "gecko")]
+        {
+            let builder = &context.builder;
+            let font = builder.get_font();
+            let parent_font = builder.get_parent_font();
 
             let mut min = parent_font.mScriptMinSize;
             if font.mXTextScale.text_zoom_enabled() {
                 min = builder.device.zoom_text(min);
             }
 
-            // Calculate scale factor following MathML Core's algorithm.
-            let scale = {
-                // Script scale factors are independent of orientation.
-                let font_metrics = context.query_font_metrics(
-                    FontBaseSize::InheritedStyle,
-                    FontMetricsOrientation::Horizontal,
-                    QueryFontMetricsFlags::NEEDS_MATH_SCALES,
-                );
-                scale_factor_for_math_depth_change(
-                    parent_font.mMathDepth as i32,
-                    font.mMathDepth as i32,
-                    font_metrics.script_percent_scale_down,
-                    font_metrics.script_script_percent_scale_down,
-                )
-            };
-
             let parent_size = parent_font.mSize.0;
             let parent_unconstrained_size = parent_font.mScriptUnconstrainedSize.0;
             let new_size = parent_size.scale_by(scale);
             let new_unconstrained_size = parent_unconstrained_size.scale_by(scale);
 
-            if scale <= 1. {
+            let (new_size, new_unconstrained_size) = if scale <= 1. {
                 // The parent size can be smaller than scriptminsize, e.g. if it
                 // was specified explicitly. Don't scale in this case, but we
                 // don't want to set it to scriptminsize either since that will
@@ -1656,12 +1667,24 @@ impl<'a> Cascade<'a> {
                     new_size.min(new_unconstrained_size.max(min)),
                     new_unconstrained_size,
                 )
-            }
-        };
-        let font = context.builder.mutate_font();
-        font.mFont.size = NonNegative(new_size);
-        font.mSize = NonNegative(new_size);
-        font.mScriptUnconstrainedSize = NonNegative(new_unconstrained_size);
+            };
+
+            let font = context.builder.mutate_font();
+            font.mFont.size = NonNegative(new_size);
+            font.mSize = NonNegative(new_size);
+            font.mScriptUnconstrainedSize = NonNegative(new_unconstrained_size);
+        }
+
+        #[cfg(feature = "servo")]
+        {
+            let parent_size = context.builder.get_parent_font().font_size.computed_size.0;
+            let new_size = parent_size.scale_by(scale);
+            let font = context.builder.mutate_font();
+            let mut font_size = font.font_size;
+            font_size.computed_size = NonNegative(new_size);
+            font_size.used_size = NonNegative(new_size);
+            font.font_size = font_size;
+        }
     }
 
     /// Seeds `context.builder.substitution_functions` with the inherited custom properties and the
